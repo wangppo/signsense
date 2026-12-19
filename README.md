@@ -7,6 +7,19 @@ A small neural model (66,312 parameters) that answers one question:
 It works on *online* (dynamic) signatures: the pen trajectory together with pressure and timing, as recorded by a tablet or a touch panel.
 The model outputs a single score. **A larger score means the signature is more likely a forgery.**
 
+![Equal error rate of the dual-branch model and of classical DTW on five public datasets](figures/eer_by_dataset.png)
+
+*Equal error rate against skilled forgeries on five public datasets, with five enrolment signatures per writer. Classical DTW uses the same features, folds and enrolment signatures. Protocol and full tables: [section 8](#8-results).*
+
+| In this repository | Contents |
+|---|---|
+| `core/sigver.py` | the model in TensorFlow: data preparation, both branches, training and cross-validation ([section 10](#10-training-code)) |
+| `core/lab/build_online_generic.py` | conversion of SigComp2011 and SignEEG to the same format |
+| `core/sig_dual.py` | enrolment and scoring in plain NumPy, for use with trained weights ([section 9](#9-reference-implementation)) |
+| `figures/` | the figures of this document |
+
+The datasets and the trained weights are not included.
+
 ## 1. Overview
 
 The model consists of two small networks that are trained separately. Their scores are added at the end.
@@ -23,22 +36,7 @@ Properties that shaped the design:
 - **Pressure is an input.** It is standardised per signature, so its absolute scale does not matter.
 - **Small and simple to run.** The only recurrent layer is a unidirectional LSTM. Enrolment is a closed-form computation, not gradient training. Every operation is a convolution, a matrix product or a point-wise function, and no loop depends on the data.
 
-```mermaid
-flowchart TD
-    Q["Query signature<br/>x, y, pressure, time, stroke starts"]
-    E["Five enrolment signatures<br/>same format"]
-    Q --> V1["Time-resampled view<br/>13 features x 128 steps, log duration"]
-    Q --> V2["Arc-length view<br/>3 shape + 4 dynamics channels x 256 steps,<br/>7 global quantities"]
-    E --> V1
-    E --> V2
-    V1 --> A["Alignment branch<br/>12,547 parameters"]
-    V2 --> H["Habit branch<br/>53,765 parameters"]
-    A --> SA["score s_A"]
-    H --> SH["score s_H"]
-    SA --> S["s = s_A / k_A + 0.6 * s_H / k_H"]
-    SH --> S
-    S --> D["compare with a threshold<br/>larger = more likely forged"]
-```
+<p align="center"><img src="figures/architecture.png" width="700" alt="Architecture: the signature is resampled in two ways; the time-resampled view feeds the alignment branch, the arc-length view feeds the habit branch, and the two scores are added"></p>
 
 ## 2. Input and the two views
 
@@ -161,6 +159,24 @@ $$s=\frac{s_A}{\kappa_A}+0.6\,\frac{s_H}{\kappa_H}$$
 
 Because the branches are trained separately and only their scores are added, we call this a dual-branch verification model rather than a single end-to-end network.
 
+### 5.1 One genuine signature and one forgery
+
+<p align="center"><img src="figures/walkthrough.png" width="780" alt="A genuine signature and a skilled forgery of the same writer at five stages of the model"></p>
+
+The figure follows two signatures of one test writer through the model: writer 24 of SVC-2004 Task 2, who was not used for training. The example is not hand-picked. Among the SVC-2004 and MOBISIG test writers of one fold it is the writer whose separation between genuine and forged scores is the median, with the genuine signature and the forgery whose scores are the median.
+
+1. **Trajectory.** Each position is coloured by the log-likelihood ratio ℓ<sub>t</sub> of the habit branch (section 4), averaged over the dynamics channels. Blue: the dynamics at this position fit the writer's own habit better. Red: they fit the copier model better.
+2. **Input tensor** of the alignment branch, 128 steps × 13 features.
+3. **Alignment attention** against the most similar enrolment signature (square root of the weights, to make weak matches visible). For the genuine signature the match follows one clean path. For the forgery the path is broken.
+4. **Personalised difference map**: the 17 channels added by step ④ of section 3. Blue: this part differs less than the enrolment signatures differ among themselves. Red: it differs more.
+5. **The eight kinds of evidence** as the ratio d<sub>k</sub> / μ<sub>k</sub> of step ⑥, on a logarithmic scale. For the genuine signature none exceeds the writer's usual level. For the forgery seven of the eight do.
+
+### 5.2 All test writers of one fold
+
+![t-SNE maps of the input features and of the evidence computed by the model, for 29 unseen writers](figures/tsne.png)
+
+t-SNE maps of the same 1,191 query signatures of 29 unseen writers (one fold). Left: the input features. Each cluster is one writer, with genuine signatures and forgeries mixed. Right: the evidence computed by the model (the 8 values of the alignment branch and the 64 hidden units of the habit branch). Genuine signatures and forgeries fall on two sides, whoever the writer is. t-SNE only preserves which points are close to each other; distances between clusters carry no meaning.
+
 ## 6. Training
 
 Training repeatedly replays the real task, *enrol five signatures, then verify some*, so the networks learn verification directly instead of learning to classify the writers of the training set. With y = 0 for genuine and y = 1 for forged, and BCE the binary cross-entropy:
@@ -181,6 +197,10 @@ E<sub>pop</sub> uses W<sub>pop</sub> on genuine signatures only. E<sub>copy</sub
 | Learning rate | 3 × 10⁻³, 20 warm-up steps, then cosine decay | one-cycle schedule, peak 3 × 10⁻³ |
 
 Both branches use AdamW with the gradient norm clipped to 1.
+
+![Training curves of both branches: loss and equal error rate for training writers and for unseen writers](figures/training_curves.png)
+
+Training curves of the first three folds (thick line: mean; band: minimum to maximum). Both lines are measured on the same 87 writers: once in a fold where they are used for training (grey), once in the fold where they are held out (coloured). The alignment branch ends at almost the same error rate for both (1.72 % and 1.82 %). The habit branch overfits: 1.53 % on training writers, 4.12 % on unseen writers.
 
 ## 7. Size and compute
 
@@ -251,6 +271,12 @@ The last row uses five seeds, the others three.
 2. The 154 writers that were never looked at while designing or tuning the model reach 1.73 %, so the model is not merely fitted to the development data.
 3. With the earliest five signatures as enrolment, the overall error rate is 2.7 times higher than with spread enrolment. Five signatures written in one sitting are very similar to each other and do not show how the writer normally varies. This is the main weakness of the model at present.
 
+![Score distributions of genuine and forged signatures for both enrolment choices](figures/score_distributions.png)
+
+![Error trade-off (DET) curves of classical DTW, of each branch alone and of the dual-branch model](figures/det_curves.png)
+
+Score distributions and error trade-off curves for one seed (42) and all 277 writers. In each fold the threshold is the equal-error threshold of the *other nine* folds, so it is never fitted on the test writers; the scores of the ten folds are then pooled. This is why the numbers in these two figures differ slightly from the three-seed means in the table.
+
 ### 8.4 Other architectures under the same protocol
 
 SVC-2004, 40 test writers, spread enrolment, single model. Every trainable model is trained on the other 36 SVC-2004 writers plus MOBISIG. The first seven models use exactly the same preprocessing as the DTW baseline, compress the whole signature into one vector and compare vector distances.
@@ -266,6 +292,8 @@ SVC-2004, 40 test writers, spread enrolment, single model. Every trainable model
 | Small Transformer | 80,384 | 5.3 M | 7.25 ± 0.08 | 93.9 |
 | Classical DTW (folds of the seven models / folds of the dual-branch model) | – | – | 5.21 / 4.90 | 96.2 / 96.6 |
 | **Dual-branch model** | **66,312** | **12.2 M** | **1.49 ± 0.49** | **98.8** |
+
+![Equal error rate and accuracy of the nine methods on SVC-2004](figures/model_comparison.png)
 
 All seven embedding models lose to classical DTW, so changing the type of network is not enough. We believe the comparison method is what matters: once a signature is compressed into a single vector, *which part differs* can no longer be seen. The dual-branch model keeps a part-by-part comparison and lets the network learn which differences indicate another writer. The ablation below, where removing the alignment doubles the error rate, is consistent with this explanation.
 
@@ -290,6 +318,10 @@ One component is removed at a time and the model is retrained from scratch. Five
 | Whole habit branch | 2.64 ± 0.09 | +0.59 ★ | 6.46 ± 0.19 | +1.02 ★ | – |
 | Whole alignment branch | 4.29 ± 0.25 | +2.24 ★ | 7.64 ± 0.21 | +2.20 ★ | – |
 | Control: average of two alignment branches | 2.45 ± 0.08 | +0.41 ★ | 6.15 ± 0.07 | +0.72 ★ | – |
+
+![Increase of the equal error rate when one component or one kind of input is removed](figures/ablation.png)
+
+The figure shows the Δ columns of this table and of the table in 8.6. Left: in the fused model, with 95 % intervals. Right: within the branch the component belongs to; for the inputs, within each branch separately.
 
 - **The alignment attention matters most.** Comparing step by step without aligning first doubles the error rate.
 - **The two branches look at different things.** Replacing the habit branch by a second alignment branch is still worse than the dual-branch model, so the gain is not just the effect of averaging two models.
@@ -321,6 +353,8 @@ A whole dataset is kept out of training: the model is trained on the other four 
 | SigComp2011 Dutch | **1.74 ± 0.11** / 2.91 ± 0.09 | 98.4 | 10.45 / 14.61 |
 | SigComp2011 Chinese | **1.37 ± 0.27** / 2.01 ± 0.44 | 98.7 | 5.85 / 16.23 |
 | SignEEG | **0.85 ± 0.11** / 1.35 ± 0.11 | 99.3 | 5.08 / 9.69 |
+
+![Equal error rate on each dataset when it is held out of training, compared with classical DTW](figures/held_out_datasets.png)
 
 The model is more accurate than DTW on all five. The Dutch and Chinese sets were recorded with the same tablet model, so they do not count as new devices for each other.
 
@@ -379,3 +413,86 @@ The weights are stored in a NumPy `.npz` archive. The trained weight file is not
 | `weight_align`, `weight_habit` | scalars | 1/κ<sub>A</sub> and 0.6/κ<sub>H</sub> of the final score |
 
 The trainable arrays add up to 12,547 (alignment) and 53,765 (habit) parameters.
+
+## 10. Training code
+
+`core/sigver.py` is the TensorFlow code behind the results of section 8: feature extraction, the two branches, the training loop and the cross-validation. The branches are written with plain `tf.Variable` and `tf.einsum` instead of Keras layers, because every weight carries a leading *model* axis. The ten folds of a cross-validation are ten models that are trained as one computation, compiled with XLA.
+
+| Where in `core/sigver.py` | Contents |
+|---|---|
+| Section 1 | time-resampled view (`feature_from_xyp`); commands `build-svc`, `build-mobisig` |
+| Section 3.1 | arc-length view (`arc_feature`, `global_feature`), the perturbed copies used for augmentation (`jitter_strokes`); command `build-strokes` |
+| Sections 3.3 and 3.4 | `AlignBranch` and `HabitBranch`: forward pass, loss, sampling of one training step, learning-rate schedule |
+| Section 3.5 | `train_branch` (AdamW), the enrolment choices, scoring, folds and score fusion; commands `cv-dual`, `train-dual` |
+
+It was run with Python 3.12, TensorFlow 2.21, NumPy 2.4, SciPy 1.17 and scikit-learn 1.9 on one GPU with 16 GB of memory. All commands are run from the repository root; `python core/sigver.py <command> -h` lists the options of a command.
+
+### 10.1 Preparing the data
+
+The datasets have to be obtained from their providers: SVC-2004 (Task 2), MOBISIG, the online part of SigComp2011 (ICDAR 2011 Signature Verification Competition) and SignEEG v1.0 (Zenodo record 8332198). The writer and the genuine/forged label are read from the file names and folder names, so the original names must be kept:
+
+| Dataset | Files expected below `--src` |
+|---|---|
+| SVC-2004 Task 2 | `U1S1.TXT` … `U40S40.TXT` |
+| MOBISIG | `USER1/SIGN_GEN_*.csv`, `USER1/SIGN_FOR_*.csv`, … |
+| SigComp2011 | the `.HWR` files of the online training set and test set, in their original `Dutch` and `Chinese` folders |
+| SignEEG | `<writer id>/Genuine/*.csv` and `<writer id>/Forged/*.csv` |
+
+Each dataset becomes one folder under `derived/`. The folder names are fixed (`DUAL_SETS` in `core/sigver.py`).
+
+```bash
+export PYTHONPATH=core
+G="python core/lab/build_online_generic.py --kin --presnorm --xy_center_scale"
+
+# time-resampled view: 13 features x 256 steps (section 2.2)
+python core/sigver.py build-svc     --kin --presnorm --src data/svc2004_task2 --out derived/data_task2_256_kin_presnorm
+python core/sigver.py build-mobisig --kin --presnorm --src data/mobisig       --out derived/data_mobisig_256_kin_presnorm
+$G --dataset sigcomp11 --src data/sigcomp2011 --out derived/data_sc11nl_256_kin_presnorm_xyc
+$G --dataset sigcomp11 --src data/sigcomp2011 --out derived/data_sc11cn_256_kin_presnorm_xyc --file_glob "**/Chinese/**/*.HWR" --uid_base 152
+$G --dataset signeeg   --src data/signeeg     --out derived/data_signeeg_256_kin_presnorm_xyc
+
+# raw strokes for the arc-length view (section 2.3): adds strokes.npz to each folder
+python core/sigver.py build-strokes --dataset svc --src data/svc2004_task2
+python core/sigver.py build-strokes --dataset mob --src data/mobisig
+$G --dataset sigcomp11 --src data/sigcomp2011 --out derived/data_sc11nl_256_kin_presnorm_xyc --strokes
+$G --dataset sigcomp11 --src data/sigcomp2011 --out derived/data_sc11cn_256_kin_presnorm_xyc --file_glob "**/Chinese/**/*.HWR" --uid_base 152 --strokes
+$G --dataset signeeg   --src data/signeeg     --out derived/data_signeeg_256_kin_presnorm_xyc --strokes
+```
+
+`--kin` adds features 9–13, `--presnorm` standardises the pressure within each signature, and `--xy_center_scale` scales X and Y after centring each signature (SigComp2011 stores whole-page coordinates, so the usual scale would leave the shape itself very small).
+
+### 10.2 Cross-validation
+
+```bash
+# all five datasets, 277 writers, 10 folds (section 8.3); repeat with --seed 1 and --seed 2
+python core/sigver.py cv-dual --sets svc,mob,nl,cn,eeg --test svc,mob,nl,cn,eeg --seed 42 --parallel 10 --out outputs/cv_all_seed42.csv
+
+# SVC-2004 only as test set, MOBISIG added to every training fold (section 8.4)
+python core/sigver.py cv-dual --sets svc,mob --test svc --seed 42 --parallel 10 --out outputs/cv_svc_seed42.csv
+
+# one dataset held out of training completely (section 8.7)
+python core/sigver.py cv-dual --sets svc,mob,nl,cn,eeg --test mob --folds 1 --seed 42 --out outputs/cv_heldout_mob_seed42.csv
+
+# component ablation (section 8.5): retrain one branch without a component, take the other branch from the full run
+python core/sigver.py cv-dual --sets svc,mob,nl,cn,eeg --test svc,mob,nl,cn,eeg --seed 42 --parallel 10 \
+    --branches align --off attn --with outputs/cv_all_seed42.npz --out outputs/cv_all_attn_seed42.csv
+
+# input ablation (section 8.6): retrain both branches without one kind of input
+python core/sigver.py cv-dual --sets svc,mob,nl,cn,eeg --test svc,mob,nl,cn,eeg --seed 42 --parallel 10 --off prs --out outputs/cv_all_prs_seed42.csv
+```
+
+On that GPU the first command trains both branches for all ten folds in about seven to nine minutes and uses about 10 GB of GPU memory; a smaller `--parallel` needs less memory and more time. Our runs set `XLA_FLAGS=--xla_gpu_autotune_level=0` and `TF_FORCE_GPU_ALLOW_GROWTH=true`. The command prints one line per branch and dataset, and writes the same numbers to the CSV file:
+
+```
+  dual  all spread EER  1.95, ACC 98.3 | 4 random draws  2.77 | earliest five  5.48
+```
+
+This is the line of seed 42 in our run (the table in section 8.3 gives the mean of three seeds). A rerun gives numbers close to these, not identical ones: on a GPU the training of the alignment branch is not bit-reproducible, even with the same seed. *spread* and *earliest five* are the two enrolment choices of section 8.2; the four random draws are an additional check. The scores of every signature are saved next to the CSV file as `.npz`, so other metrics can be computed without retraining. The names accepted by `--off` are listed in the docstrings of `AlignBranch` and `HabitBranch`.
+
+### 10.3 Training the model for deployment
+
+```bash
+python core/sigver.py train-dual --cv outputs/cv_all_seed42.npz --out outputs/model/deploy_dual.npz
+```
+
+This trains one model on all writers except the SigComp2011 Chinese author discussed in section 8.1 (`--skip`). The scales κ<sub>A</sub> and κ<sub>H</sub> of the final score come from the out-of-fold scores of the cross-validation given by `--cv`. The result is the weight file of section 9 and can be loaded with `sig_dual.Model`. Besides the arrays listed there it contains `sets` and `scale` (the per-dataset feature statistics used during training, which the reference implementation replaces by the user's own) and `th_far0.05`, `th_far0.01`, `th_far0.001`: the scores below which 5 %, 1 % and 0.1 % of the out-of-fold skilled forgeries were accepted, with earliest-five enrolment.
